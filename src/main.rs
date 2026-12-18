@@ -2,6 +2,7 @@
 //! Reads TypeScript (.ts/.tsx) and Rust (.rs) with tree-sitter.
 //!
 //!   codemap map <file|dir>...             declarations with signatures and line ranges
+//!   codemap map --brief <dir>...          one line per file: its declared names
 //!   codemap show <file> <Symbol>          full source of one declaration (Type.method works)
 //!   codemap find <Name> [dir]             where a name is declared and referenced
 //!   codemap add <file> --after <Symbol>   insert stdin after that declaration (syntax-checked)
@@ -36,7 +37,7 @@ fn lang_of(path: &Path) -> Option<Lang> {
     }
     match path.extension()?.to_str()? {
         "ts" | "mts" | "cts" => Some(Lang::Ts),
-        "tsx" => Some(Lang::Tsx),
+        "tsx" | "js" | "jsx" | "mjs" | "cjs" => Some(Lang::Tsx),
         "rs" => Some(Lang::Rust),
         _ => None,
     }
@@ -103,7 +104,20 @@ fn ts_value_summary(src: &str, v: Node) -> String {
     match v.kind() {
         "object" => format!("{{ {} props }}", named_children(v).iter().filter(|c| c.kind() != "comment").count()),
         "array" => format!("[ {} items ]", named_children(v).iter().filter(|c| c.kind() != "comment").count()),
-        "call_expression" => format!("{}(…)", one_line(&field_text(src, v, "function").unwrap_or_default(), 60)),
+        "call_expression" => {
+            // a chain split over lines (`z\n  .object(…)`) reads as `z.object(…)`
+            let callee = one_line(&format!("{}{}", field_text(src, v, "function").unwrap_or_default(), field_text(src, v, "type_arguments").unwrap_or_default()), 60).replace(" .", ".").replace(" ?.", "?.");
+            // memo(function X(props) {…}), forwardRef((props, ref) => …), create<State>()((set) => …): show the wrapped function's head
+            let inner = v.child_by_field_name("arguments").and_then(|a| named_children(a).into_iter().find(|c| matches!(c.kind(), "arrow_function" | "function_expression" | "function")));
+            match inner {
+                Some(f) => format!("{callee}({} …)", head(src, f, f.child_by_field_name("body"))),
+                // short calls are shown whole: memo(SessionRowImpl), z.enum(['a', 'b'])
+                None => {
+                    let args = field_text(src, v, "arguments").unwrap_or_default();
+                    if args.len() <= 60 && !args.contains('\n') { format!("{callee}{args}") } else { format!("{callee}(…)") }
+                }
+            }
+        }
         _ => one_line(text(src, v), 60),
     }
 }
@@ -156,6 +170,30 @@ fn ts_decl<'t>(src: &str, item: Node<'t>, inner: Node<'t>, export: &str) -> Vec<
     }
 }
 
+const TEST_FNS: [&str; 6] = ["describe", "it", "test", "suite", "beforeEach", "afterEach"];
+
+/// `describe('x', () => { it('y', …) })` → a Decl per block, nested; name = the title.
+fn test_block<'t>(src: &str, st: Node<'t>) -> Option<Decl<'t>> {
+    let call = named_children(st).into_iter().find(|c| c.kind() == "call_expression")?;
+    let callee = text(src, call.child_by_field_name("function")?).to_string();
+    // describe.each(table)('title', fn): the outer call's function is itself a call
+    let base = callee.split(['.', '(']).next().unwrap_or("");
+    if !TEST_FNS.contains(&base) {
+        return None;
+    }
+    let args = named_children(call.child_by_field_name("arguments")?);
+    let title = args.first().filter(|a| matches!(a.kind(), "string" | "template_string")).map(|a| text(src, *a).to_string()).unwrap_or_default();
+    let label = one_line(callee.split('(').next().unwrap_or(&callee), 40);
+    let mut children = vec![];
+    if let Some(f) = args.iter().find(|a| matches!(a.kind(), "arrow_function" | "function_expression" | "function")) {
+        if let Some(body) = f.child_by_field_name("body").filter(|b| b.kind() == "statement_block") {
+            children = named_children(body).into_iter().filter(|c| c.kind() == "expression_statement").filter_map(|c| test_block(src, c)).collect();
+        }
+    }
+    let name = title.trim_matches(|c| c == '\'' || c == '"' || c == '`').to_string();
+    Some(Decl { sig: format!("{label}({})", one_line(&title, 100)), name, node: st, children })
+}
+
 fn ts_decls<'t>(src: &str, root: Node<'t>) -> Vec<Decl<'t>> {
     let mut out = vec![];
     for st in named_children(root) {
@@ -164,7 +202,12 @@ fn ts_decls<'t>(src: &str, root: Node<'t>) -> Vec<Decl<'t>> {
                 out.extend(ts_decl(src, st, d, "export "));
             } else if text(src, st).starts_with("export default") {
                 out.push(Decl { name: "default".into(), node: st, sig: one_line(text(src, st), 120), children: vec![] });
+            } else {
+                // re-exports: `export * from './x'`, `export { a, b } from './x'`
+                out.push(Decl { name: String::new(), node: st, sig: one_line(text(src, st), 160), children: vec![] });
             }
+        } else if st.kind() == "expression_statement" {
+            out.extend(test_block(src, st));
         } else {
             out.extend(ts_decl(src, st, st, ""));
         }
@@ -237,6 +280,29 @@ fn walk(p: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// One line per file: its declared names (for finding where things live in a big tree).
+fn brief_file(path: &Path) -> Result<String, String> {
+    let (lang, src) = load(path)?;
+    let tree = parse(lang, &src);
+    let mut names: Vec<String> = decls(lang, &src, &tree)
+        .iter()
+        .filter(|d| !d.name.is_empty())
+        .map(|d| if d.sig.starts_with("describe(") || d.sig.starts_with("it(") || d.sig.starts_with("test(") { format!("'{}'", one_line(&d.name, 40)) } else { d.name.clone() })
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|n| seen.insert(n.clone()));
+    let re: usize = decls(lang, &src, &tree).iter().filter(|d| d.name.is_empty()).count();
+    let extra = if re > 0 { format!(" +{re} re-exports") } else { String::new() };
+    Ok(format!("{} ({}): {}{extra}", path.display(), src.lines().count(), names.join(", ")))
+}
+
+fn push_children(children: &[Decl], depth: usize, out: &mut Vec<String>) {
+    for c in children {
+        out.push(format!("{}{}  // {}", "  ".repeat(depth), c.sig, lines(c.node)));
+        push_children(&c.children, depth + 1, out);
+    }
+}
+
 fn map_file(path: &Path) -> Result<String, String> {
     let (lang, src) = load(path)?;
     let tree = parse(lang, &src);
@@ -255,9 +321,7 @@ fn map_file(path: &Path) -> Result<String, String> {
     }
     for d in decls(lang, &src, &tree) {
         out.push(format!("{}  // {}", d.sig, lines(d.node)));
-        for c in &d.children {
-            out.push(format!("  {}  // {}", c.sig, lines(c.node)));
-        }
+        push_children(&d.children, 1, &mut out);
     }
     Ok(out.join("\n"))
 }
@@ -319,6 +383,12 @@ fn first_error_line(n: Node) -> Option<usize> {
     }).filter(|c| c.has_error() || c.is_missing()).find_map(first_error_line)
 }
 
+/// Match the file's line endings (CRLF files stay CRLF).
+fn eol(src: &str, code: &str) -> String {
+    let lf = code.replace("\r\n", "\n");
+    if src.contains("\r\n") { lf.replace('\n', "\r\n") } else { lf }
+}
+
 fn stdin_code() -> String {
     let mut s = String::new();
     std::io::stdin().read_to_string(&mut s).ok();
@@ -330,7 +400,7 @@ fn replace(path: &Path, symbol: &str) -> Result<(), String> {
     let tree = parse(lang, &src);
     let (s, e, range) = locate(lang, &src, &tree, symbol)?;
     let code = stdin_code();
-    let next = format!("{}{}{}", &src[..s], code.trim_start(), &src[e..]);
+    let next = format!("{}{}{}", &src[..s], eol(&src, code.trim_start()), &src[e..]);
     write_checked(path, lang, &src, next)?;
     out!("replaced {symbol} ({range}) in {}", path.display());
     Ok(())
@@ -346,7 +416,7 @@ fn add(path: &Path, after: &str) -> Result<(), String> {
     let code = stdin_code();
     let code = if indent.is_empty() || code.starts_with(&indent) { code } else { code.lines().map(|l| if l.is_empty() { String::new() } else { format!("{indent}{l}") }).collect::<Vec<_>>().join("\n") };
     let code = code.trim_start();
-    let next = format!("{}\n\n{indent}{code}{}", &src[..e], &src[e..]);
+    let next = format!("{}{}{indent}{}{}", &src[..e], eol(&src, "\n\n"), eol(&src, code), &src[e..]);
     write_checked(path, lang, &src, next)?;
     out!("added after {after} ({range}) in {}", path.display());
     Ok(())
@@ -398,14 +468,22 @@ fn find(name: &str, dir: &Path) -> Result<(), String> {
 }
 
 fn check(dir: &Path) -> Result<(), String> {
-    let (cmd, args, pat): (&str, Vec<&str>, &str) = if dir.join("Cargo.toml").exists() {
-        ("cargo", vec!["check", "-q", "--message-format=short"], "error")
-    } else if dir.join("tsconfig.json").exists() {
-        ("npx", vec!["tsc", "--noEmit", "--pretty", "false"], " error TS")
-    } else {
+    if dir.join("Cargo.toml").exists() {
+        return run_check(dir, "cargo", &["check", "-q", "--message-format=short"], "error");
+    }
+    if !dir.join("tsconfig.json").exists() {
         return Err("no Cargo.toml or tsconfig.json in that folder".into());
-    };
-    let out = Command::new(cmd).args(&args).current_dir(dir).output().map_err(|e| e.to_string())?;
+    }
+    // the project's own tsc is faster than npx and works the same on Windows
+    let local = dir.join("node_modules").join(".bin").join(if cfg!(windows) { "tsc.cmd" } else { "tsc" });
+    if local.exists() {
+        return run_check(dir, local.to_string_lossy().as_ref(), &["--noEmit", "--pretty", "false"], " error TS");
+    }
+    run_check(dir, if cfg!(windows) { "npx.cmd" } else { "npx" }, &["tsc", "--noEmit", "--pretty", "false"], " error TS")
+}
+
+fn run_check(dir: &Path, cmd: &str, args: &[&str], pat: &str) -> Result<(), String> {
+    let out = Command::new(cmd).args(args).current_dir(dir).output().map_err(|e| format!("{cmd}: {e}"))?;
     let all = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     let errs: Vec<&str> = all.lines().filter(|l| l.contains(pat) && !l.starts_with("error: could not compile")).collect();
     if errs.is_empty() && out.status.success() {
@@ -421,18 +499,23 @@ fn check(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-const USAGE: &str = "usage: codemap map <path..> | show <file> <Symbol> | find <Name> [dir] | add <file> --after <Symbol> < code | replace <file> <Symbol> < code | check [dir]";
+const USAGE: &str = "usage: codemap map [--brief] <path..> | show <file> <Symbol> | find <Name> [dir] | add <file> --after <Symbol> < code | replace <file> <Symbol> < code | check [dir]";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let a = |i: usize| args.get(i).map(String::as_str);
     let result = match a(0) {
         Some("map") if args.len() > 1 => {
+            let brief = args.iter().any(|a| a == "--brief");
             let mut files = vec![];
-            for p in &args[1..] {
+            for p in args[1..].iter().filter(|a| *a != "--brief") {
                 walk(Path::new(p), &mut files);
             }
-            files.iter().map(|f| map_file(f)).collect::<Result<Vec<_>, _>>().map(|v| out!("{}", v.join("\n\n")))
+            if brief {
+                files.iter().map(|f| brief_file(f)).collect::<Result<Vec<_>, _>>().map(|v| out!("{}", v.join("\n")))
+            } else {
+                files.iter().map(|f| map_file(f)).collect::<Result<Vec<_>, _>>().map(|v| out!("{}", v.join("\n\n")))
+            }
         }
         Some("show") if args.len() == 3 => show(Path::new(&args[1]), &args[2]),
         Some("replace") if args.len() == 3 => replace(Path::new(&args[1]), &args[2]),

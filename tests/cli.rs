@@ -95,3 +95,55 @@ fn unknown_symbol_lists_names() {
     let (ok, _, err) = codemap(&["show", "tests/fixtures/sample.ts", "nope"], None);
     assert!(!ok && err.contains("Top-level: Hex, clamp, contrast, RULES, Palette"));
 }
+
+#[test]
+fn map_shows_wrapped_components_and_stores() {
+    let (ok, out, _) = codemap(&["map", "tests/fixtures/Card.tsx"], None);
+    assert!(ok);
+    assert!(out.contains("export const Card = memo(function Card({ title }: CardProps) …)  // L6-8"));
+    assert!(out.contains("export const Input = forwardRef<View, CardProps>((props, ref) =>"));
+    assert!(out.contains("export const Named = memo(CardImpl)"));
+    assert!(out.contains("export const useStore = create<{ n: number }>()((set) => …)"));
+}
+
+#[test]
+fn map_shows_reexports_and_tests() {
+    let (ok, out, _) = codemap(&["map", "tests/fixtures/index.ts", "tests/fixtures/math.spec.ts"], None);
+    assert!(ok);
+    assert!(out.contains("export * from './Card';  // L1-1"));
+    assert!(out.contains("export { helper as util } from './util';  // L2-2"));
+    assert!(out.contains("describe('math')  // L3-10"));
+    assert!(out.contains("  it('adds')  // L4-6"));
+    assert!(out.contains("  describe.each('table %i')  // L7-9"));
+    assert!(out.contains("    it('works')  // L8-8"));
+}
+
+#[test]
+fn map_reads_javascript_and_brief() {
+    let (ok, out, _) = codemap(&["map", "tests/fixtures/legacy.js"], None);
+    assert!(ok && out.contains("export function legacy(a)  // L1-3"));
+    let (ok, out, _) = codemap(&["map", "--brief", "tests/fixtures"], None);
+    assert!(ok);
+    assert!(out.contains("tests/fixtures/sample.ts (18): Hex, clamp, contrast, RULES, Palette"));
+    assert!(out.contains("tests/fixtures/index.ts (2):  +2 re-exports"));
+}
+
+#[test]
+fn edits_keep_crlf_line_endings() {
+    let dir = std::env::temp_dir().join(format!("codemap-crlf-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("win.ts");
+    fs::write(&f, "export const a = 1;\r\nexport const b = 2;\r\n").unwrap();
+    let f = f.to_string_lossy().to_string();
+    let (ok, _, _) = codemap(&["add", &f, "--after", "a"], Some("export const c = (n: number) => {\n  return n;\n};"));
+    assert!(ok);
+    let text = fs::read_to_string(&f).unwrap();
+    assert!(!text.replace("\r\n", "").contains('\n'), "every line ending must stay CRLF");
+    assert!(text.contains("export const a = 1;\r\n\r\nexport const c"));
+}
+
+#[test]
+fn brief_lists_each_name_once() {
+    let (ok, out, _) = codemap(&["map", "--brief", "tests/fixtures/sample.rs"], None);
+    assert!(ok && out.contains("sample.rs (19): Graph, count"));
+}

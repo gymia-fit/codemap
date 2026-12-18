@@ -3,7 +3,7 @@
 Token-cheap code navigation and editing for AI agents. Instead of reading whole files, an agent reads a map of
 signatures with line ranges, looks at only the declarations it needs, and edits one declaration at a time.
 
-Reads **TypeScript (.ts, .tsx)** and **Rust (.rs)** with tree-sitter. One small binary, no runtime needed.
+Reads **TypeScript (.ts, .tsx), JavaScript (.js, .jsx, .mjs, .cjs)** and **Rust (.rs)** with tree-sitter. One small binary, no runtime needed.
 
 ## Install
 
@@ -18,6 +18,7 @@ Run from the repository root.
 | Command | What it does |
 |---|---|
 | `codemap map <file\|dir>...` | Every declaration's signature with its line range |
+| `codemap map --brief <dir>...` | One line per file with its declared names: an overview of a big tree |
 | `codemap show <file> <Symbol>` | One declaration's code (`Class.method`, `Type.method` for Rust `impl` blocks) |
 | `codemap find <Name> [dir]` | Where a name is declared and every line that references it |
 | `codemap add <file> --after <Symbol>` | Insert code from stdin after a declaration, keeping indentation |
@@ -25,6 +26,10 @@ Run from the repository root.
 | `codemap check [dir]` | `tsc --noEmit` (tsconfig.json) or `cargo check` (Cargo.toml), errors only, max 15 lines |
 
 `add` and `replace` re-parse the file and refuse an edit that would break the syntax; the file is left unchanged.
+The map also shows re-exports (`export * from …`), the props of components wrapped in `memo`/`forwardRef`,
+the state type of `create<State>()` stores, and `describe`/`it`/`test` blocks with their line ranges.
+Edits keep the file's line endings (CRLF files stay CRLF). `check` uses the project's own `node_modules/.bin/tsc` when present.
+
 Directories are walked recursively, skipping `node_modules`, `target` and dot folders; `.d.ts` files are skipped.
 
 Example:
@@ -64,6 +69,7 @@ every agent pays to start.
 | Bug fixes, cross-file rename, code questions | 32k | 31k (−5%), fewer calls, −17% time |
 
 - A map of the whole `src` folder is 61k tokens; the files themselves are 482k.
+- On a 1,714-file React Native app (1.8M tokens of source): full map 385k tokens (−79%), `--brief` overview 61k (−97%), in under 1 s.
 - Every codemap run passed all hidden checks and all existing tests.
 - Speed on 170 files: map 213 ms, find 25 ms, show 11 ms. `check` is as slow as `tsc` / `cargo check`.
 - Each setup ran twice per round, so treat the percentages as directions, not guarantees.
