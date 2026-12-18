@@ -1,0 +1,15 @@
+[package]
+name = "codemap"
+version = "0.1.0"
+edition = "2024"
+description = "Token-cheap code map and edit tool for AI agents (TypeScript + Rust, tree-sitter)"
+license = "MIT"
+
+[profile.release]
+strip = true
+lto = true
+
+[dependencies]
+tree-sitter = "0.27.3"
+tree-sitter-rust = "0.24.2"
+tree-sitter-typescript = "0.23.2"
