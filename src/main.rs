@@ -30,6 +30,11 @@ enum Lang {
     Rust,
 }
 
+/// Paths are always printed with forward slashes, the same on every OS.
+fn shown(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
 fn lang_of(path: &Path) -> Option<Lang> {
     let name = path.to_string_lossy();
     if name.ends_with(".d.ts") {
@@ -256,8 +261,8 @@ fn decls<'t>(lang: Lang, src: &str, tree: &'t Tree) -> Vec<Decl<'t>> {
 }
 
 fn load(path: &Path) -> Result<(Lang, String), String> {
-    let lang = lang_of(path).ok_or_else(|| format!("{} is not a .ts/.tsx/.rs file", path.display()))?;
-    let src = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let lang = lang_of(path).ok_or_else(|| format!("{} is not a .ts/.tsx/.js/.rs file", shown(path)))?;
+    let src = fs::read_to_string(path).map_err(|e| format!("{}: {e}", shown(path)))?;
     Ok((lang, src))
 }
 
@@ -293,7 +298,7 @@ fn brief_file(path: &Path) -> Result<String, String> {
     names.retain(|n| seen.insert(n.clone()));
     let re: usize = decls(lang, &src, &tree).iter().filter(|d| d.name.is_empty()).count();
     let extra = if re > 0 { format!(" +{re} re-exports") } else { String::new() };
-    Ok(format!("{} ({}): {}{extra}", path.display(), src.lines().count(), names.join(", ")))
+    Ok(format!("{} ({}): {}{extra}", shown(path), src.lines().count(), names.join(", ")))
 }
 
 fn push_children(children: &[Decl], depth: usize, out: &mut Vec<String>) {
@@ -306,7 +311,7 @@ fn push_children(children: &[Decl], depth: usize, out: &mut Vec<String>) {
 fn map_file(path: &Path) -> Result<String, String> {
     let (lang, src) = load(path)?;
     let tree = parse(lang, &src);
-    let mut out = vec![format!("## {} ({} lines)", path.display(), src.lines().count())];
+    let mut out = vec![format!("## {} ({} lines)", shown(path), src.lines().count())];
     let root = tree.root_node();
     let imports: Vec<String> = named_children(root)
         .into_iter()
@@ -402,7 +407,7 @@ fn replace(path: &Path, symbol: &str) -> Result<(), String> {
     let code = stdin_code();
     let next = format!("{}{}{}", &src[..s], eol(&src, code.trim_start()), &src[e..]);
     write_checked(path, lang, &src, next)?;
-    out!("replaced {symbol} ({range}) in {}", path.display());
+    out!("replaced {symbol} ({range}) in {}", shown(path));
     Ok(())
 }
 
@@ -418,7 +423,7 @@ fn add(path: &Path, after: &str) -> Result<(), String> {
     let code = code.trim_start();
     let next = format!("{}{}{indent}{}{}", &src[..e], eol(&src, "\n\n"), eol(&src, code), &src[e..]);
     write_checked(path, lang, &src, next)?;
-    out!("added after {after} ({range}) in {}", path.display());
+    out!("added after {after} ({range}) in {}", shown(path));
     Ok(())
 }
 
@@ -462,7 +467,7 @@ fn find(name: &str, dir: &Path) -> Result<(), String> {
         }
         let more = if refs.len() > 20 { format!(" (+{})", refs.len() - 20) } else { String::new() };
         let decl = if declared.is_empty() { String::new() } else { format!(" [declared {}]", declared.join(",")) };
-        out!("{}{decl} refs: {}{more}", f.display(), refs.iter().take(20).cloned().collect::<Vec<_>>().join(","));
+        out!("{}{decl} refs: {}{more}", shown(&f), refs.iter().take(20).cloned().collect::<Vec<_>>().join(","));
     }
     Ok(())
 }
